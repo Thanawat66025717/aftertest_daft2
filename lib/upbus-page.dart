@@ -93,8 +93,6 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
   }
 
   // ... (ฟังก์ชันโหลดเส้นทาง _loadAllRoutes, _parseGeoJson, _filterRoutes คงเดิม) ...
-  // เพื่อความกระชับ ผมละไว้ในส่วนที่ไม่ได้แก้ แต่ถ้าคุณก๊อปไปให้ใช้โค้ดเดิมในส่วนนี้ได้เลย
-  // หรือถ้าต้องการตัวเต็มจริงๆ ให้บอกผมอีกที แต่หลักๆ Logic เดิมไม่เปลี่ยน
 
   // (ใส่โค้ด _loadAllRoutes, _parseGeoJson, _filterRoutes เดิมของคุณตรงนี้)
   /// โหลดเส้นทางรถบัสทั้ง 3 สายจากไฟล์ GeoJSON แล้วแปลงเป็น Polyline สำหรับแสดงบนแผนที่
@@ -188,7 +186,9 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
   Future<void> _initializeServices() async {
     await NotificationService.initialize();
     // Initialize GlobalLocationService here to ensure UI is ready for permission dialogs
-    GlobalLocationService().initialize();
+    if (mounted) {
+      context.read<GlobalLocationService>().initialize();
+    }
   }
 
   @override
@@ -201,7 +201,20 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
   @override
   Widget build(BuildContext context) {
     final locationService = context.watch<GlobalLocationService>();
-    final buses = locationService.buses;
+    final allBuses = locationService.buses;
+
+    // Filter buses based on selected route index
+    final buses = allBuses.where((bus) {
+      if (_selectedRouteIndex == 0) return true; // Show all
+      if (_selectedRouteIndex == 1)
+        return bus.routeColor.toLowerCase() == 'green';
+      if (_selectedRouteIndex == 2)
+        return bus.routeColor.toLowerCase() == 'red';
+      if (_selectedRouteIndex == 3)
+        return bus.routeColor.toLowerCase() == 'blue';
+      return true;
+    }).toList();
+
     final notifyEnabled = locationService.notifyEnabled;
 
     return Scaffold(
@@ -663,16 +676,19 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
                         onTap: () {
                           // ไปหน้า Bus Stop พร้อมส่งข้อมูลป้ายที่ใกล้ที่สุด
                           final closestStop = locationService.findClosestStop();
-                          Navigator.pushReplacementNamed(
-                            context,
-                            '/busStop',
-                            arguments: closestStop != null
-                                ? {
-                                    'name': closestStop['name'],
-                                    'routeId': closestStop['route_id'],
-                                  }
-                                : null,
-                          );
+                          if (closestStop != null) {
+                            Navigator.pushNamed(
+                              context,
+                              '/busStopMap',
+                              arguments: {
+                                'id': closestStop['id'],
+                                'name': closestStop['name'],
+                                'lat': closestStop['lat'],
+                                'long': closestStop['long'],
+                                'routeId': closestStop['route_id'],
+                              },
+                            );
+                          }
                         },
                         child: Container(
                           width: double.infinity,
@@ -841,10 +857,10 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
               color: Colors.white,
               fontSize: 24,
               fontWeight: FontWeight.bold,
-              letterSpacing: 1.5,
             ),
           ),
           const Spacer(),
+
           Builder(
             builder: (ctx) => IconButton(
               icon: const Icon(Icons.menu, color: Colors.white),
@@ -859,23 +875,30 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
   Widget _floatingMapIcon({
     required IconData icon,
     required VoidCallback onTap,
-    Color? color,
+    Color color = Colors.white,
+    Color iconColor = Colors.blue,
   }) {
-    return Material(
-      color: color ?? Colors.white,
-      elevation: 3,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Icon(
-            icon,
-            color: color != null ? Colors.white : Colors.grey.shade800,
-          ),
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 50,
+        height: 50,
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.2),
+              blurRadius: 8,
+              offset: const Offset(0, 4),
+            ),
+          ],
         ),
+        child: Icon(
+          icon,
+          color: iconColor,
+          size: 28,
+        ), // Adjust icon size slightly
       ),
     );
   }
@@ -1119,9 +1142,11 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
     if (selectedNotifyRouteId == null) {
       targetBus = locationService.closestBus;
     } else {
-      final filtered = buses
-          .where((b) => b.routeId == selectedNotifyRouteId)
-          .toList();
+      final targetId = selectedNotifyRouteId.trim().toLowerCase();
+      final filtered = buses.where((b) {
+        final busRouteId = b.routeId.trim().toLowerCase();
+        return busRouteId.contains(targetId) || targetId.contains(busRouteId);
+      }).toList();
       if (filtered.isNotEmpty) {
         filtered.sort(
           (a, b) => (a.distanceToUser ?? double.infinity).compareTo(

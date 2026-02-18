@@ -41,6 +41,11 @@ class _PlanPageState extends State<PlanPage> {
   // เก็บ GeoJSON segments แบบละเอียด (Start -> End)
   final List<Map<String, dynamic>> _detailedRouteSegments = [];
 
+  // --- Cached Bus Stops ---
+  List<DropdownMenuItem<String>> _busStopItems = [];
+  Map<String, String> _stopIdToName = {};
+  bool _isLoadingStops = true;
+
   // พิกัดเริ่มต้น (ม.พะเยา)
   static const LatLng _kUniversity = LatLng(
     19.03011372185138,
@@ -51,6 +56,53 @@ class _PlanPageState extends State<PlanPage> {
   void initState() {
     super.initState();
     _loadRouteGeoJson();
+    _loadBusStops(); // Load stops once
+  }
+
+  Future<void> _loadBusStops() async {
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection('Bus stop')
+          .get();
+
+      final List<DropdownMenuItem<String>> items = [];
+      final Map<String, String> idMap = {};
+
+      for (var doc in snapshot.docs) {
+        final data = doc.data();
+        final name = data['name'].toString();
+
+        idMap[doc.id] = name;
+        items.add(
+          DropdownMenuItem(
+            value: doc.id,
+            child: Text(name, overflow: TextOverflow.ellipsis),
+          ),
+        );
+      }
+
+      // Optional: Sort by name
+      items.sort((a, b) {
+        final nameA = (a.child as Text).data ?? "";
+        final nameB = (b.child as Text).data ?? "";
+        return nameA.compareTo(nameB);
+      });
+
+      if (mounted) {
+        setState(() {
+          _busStopItems = items;
+          _stopIdToName = idMap;
+          _isLoadingStops = false;
+        });
+      }
+    } catch (e) {
+      debugPrint("Error loading bus stops: $e");
+      if (mounted) {
+        setState(() {
+          _isLoadingStops = false;
+        });
+      }
+    }
   }
 
   Future<void> _loadRouteGeoJson() async {
@@ -1225,44 +1277,60 @@ class _PlanPageState extends State<PlanPage> {
     IconData icon,
     Color color,
     String? val,
-    Function(String?, String?) onChange,
-  ) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance.collection('Bus stop').snapshots(),
-      builder: (context, snapshot) {
-        List<DropdownMenuItem<String>> items = [];
-        Map<String, String> idToName = {};
-        if (snapshot.hasData) {
-          for (var d in snapshot.data!.docs) {
-            final data = d.data() as Map<String, dynamic>;
-            final name = data['name'] ?? '-';
-            idToName[d.id] = name;
-            items.add(DropdownMenuItem(value: d.id, child: Text(name)));
-          }
-        }
-        return Container(
-          decoration: BoxDecoration(
-            color: Colors.grey.shade100,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: val,
-              isExpanded: true,
-              items: items,
-              onChanged: (newVal) => onChange(newVal, idToName[newVal]),
-              hint: Row(
-                children: [
-                  Icon(icon, color: color, size: 20),
-                  const SizedBox(width: 8),
-                  Text(label),
-                ],
-              ),
+    Function(String?, String?) onChange, {
+    String? excludeId,
+  }) {
+    if (_isLoadingStops) {
+      return Container(
+        decoration: BoxDecoration(
+          color: Colors.grey.shade100,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
             ),
+            const SizedBox(width: 10),
+            Text("กำลังโหลดข้อมูลป้าย..."),
+          ],
+        ),
+      );
+    }
+
+    // Filter items based on excludeId
+    final displayItems = excludeId == null
+        ? _busStopItems
+        : _busStopItems.where((item) => item.value != excludeId).toList();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.grey.shade100,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: val,
+          isExpanded: true,
+          items: displayItems,
+          onChanged: (newVal) {
+            if (newVal != null) {
+              onChange(newVal, _stopIdToName[newVal]);
+            }
+          },
+          hint: Row(
+            children: [
+              Icon(icon, color: color, size: 20),
+              const SizedBox(width: 8),
+              Text(label),
+            ],
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 
@@ -1405,6 +1473,7 @@ class _PlanPageState extends State<PlanPage> {
                 _selectedSourceName = name;
               });
             },
+            excludeId: _selectedDestinationId, // Exclude selected destination
           ),
           Container(
             height: 12,
@@ -1423,6 +1492,7 @@ class _PlanPageState extends State<PlanPage> {
                 _selectedDestinationName = name;
               });
             },
+            excludeId: _selectedSourceId, // Exclude selected source
           ),
           const SizedBox(height: 10),
           SizedBox(

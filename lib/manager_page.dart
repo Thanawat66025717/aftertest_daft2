@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_database/firebase_database.dart';
@@ -23,14 +24,253 @@ class _ManagerPageState extends State<ManagerPage>
   String _driverSearch = '';
   String _driverRouteFilter = 'all'; // all, green, red, blue
 
+  // Off-route tracking
+  Map<String, DateTime> _recentOffRoutes = {};
+
+  // Schedule Data
+  Map<String, String> _startSchedule = {}; // bus_id -> route (green, red, blue)
+  DateTimeRange _selectedDateRange = DateTimeRange(
+    start: DateTime.now(),
+    end: DateTime.now(),
+  );
+  String _scheduleSearch = '';
+  String _scheduleFilter = 'all'; // all, assigned, unassigned
+
+  // Active Off-Route Alert
+  Map<String, dynamic>? _activeOffRouteAlert;
+  Timer? _alertDismissTimer;
+
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(length: 4, vsync: this);
+    _listenToOffRouteLogs();
+    _loadTodaySchedule();
+  }
+
+  Future<void> _loadTodaySchedule() async {
+    // Load schedule for the START date of the range
+    final dateStr =
+        "${_selectedDateRange.start.year}-${_selectedDateRange.start.month}-${_selectedDateRange.start.day}";
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection('bus_schedule')
+          .doc(dateStr)
+          .get();
+
+      if (snapshot.exists && snapshot.data() != null) {
+        final data = snapshot.data()!;
+        setState(() {
+          _startSchedule.clear();
+          data.forEach((key, value) {
+            _startSchedule[key] = value.toString();
+          });
+        });
+      } else {
+        setState(() {
+          _startSchedule.clear();
+        });
+      }
+    } catch (e) {
+      debugPrint("Error loading schedule: $e");
+    }
+  }
+
+  Future<void> _saveSchedule(String busId, String route) async {
+    try {
+      // Loop through all days in the selected range
+      int days = _selectedDateRange.end
+          .difference(_selectedDateRange.start)
+          .inDays;
+      if (days < 0) days = 0;
+
+      for (int i = 0; i <= days; i++) {
+        final date = _selectedDateRange.start.add(Duration(days: i));
+        final dateStr = "${date.year}-${date.month}-${date.day}";
+
+        if (route == "unassigned") {
+          // Delete or set to null
+          await FirebaseFirestore.instance
+              .collection('bus_schedule')
+              .doc(dateStr)
+              .set({
+                busId: FieldValue.delete(),
+                'last_updated': FieldValue.serverTimestamp(),
+              }, SetOptions(merge: true));
+        } else {
+          await FirebaseFirestore.instance
+              .collection('bus_schedule')
+              .doc(dateStr)
+              .set({
+                busId: route,
+                'last_updated': FieldValue.serverTimestamp(),
+              }, SetOptions(merge: true));
+        }
+      }
+
+      setState(() {
+        if (route == "unassigned") {
+          _startSchedule.remove(busId);
+        } else {
+          _startSchedule[busId] = route;
+        }
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            route == "unassigned"
+                ? "ยกเลิกเส้นทางแล้ว"
+                : "บันทึกตารางเดินรถเรียบร้อย (ทั้งช่วงเวลา)",
+          ),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text("เกิดข้อผิดพลาด: $e")));
+    }
+  }
+
+  Future<void> _clearAllSchedules() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text("ยืนยันการล้างข้อมูล"),
+        content: const Text(
+          "คุณแน่ใจหรือไม่ที่จะลบตารางเดินรถทั้งหมดในช่วงวันที่เลือก? ข้อมูลจะหายไปถาวร",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text("ยกเลิก"),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text("ยืนยัน", style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      try {
+        // Loop through all days in the selected range
+        int days = _selectedDateRange.end
+            .difference(_selectedDateRange.start)
+            .inDays;
+        if (days < 0) days = 0;
+
+        for (int i = 0; i <= days; i++) {
+          final date = _selectedDateRange.start.add(Duration(days: i));
+          final dateStr = "${date.year}-${date.month}-${date.day}";
+
+          await FirebaseFirestore.instance
+              .collection('bus_schedule')
+              .doc(dateStr)
+              .delete();
+        }
+
+        setState(() {
+          _startSchedule.clear();
+        });
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("ล้างตารางเดินรถเรียบร้อยแล้ว")),
+        );
+      } catch (e) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text("เกิดข้อผิดพลาด: $e")));
+      }
+    }
+  }
+
+  void _listenToOffRouteLogs() {
+    // Listen to recent off-route logs
+    FirebaseFirestore.instance
+        .collection('off_route_logs')
+        .orderBy('timestamp', descending: true)
+        .limit(1) // Just catch the latest one for banner
+        .snapshots()
+        .listen((snapshot) {
+          if (!mounted) return;
+          if (snapshot.docs.isEmpty) return;
+
+          final data = snapshot.docs.first.data();
+          final timestamp = data['timestamp'] as Timestamp?;
+          if (timestamp == null) return;
+
+          final logTime = timestamp.toDate();
+          final now = DateTime.now();
+          final diff = now.difference(logTime);
+
+          // If log is recent (< 1 minute), show alert
+          if (diff.inSeconds < 60) {
+            setState(() {
+              _activeOffRouteAlert = data;
+              _activeOffRouteAlert!['id'] =
+                  snapshot.docs.first.id; // Store Doc ID too
+            });
+
+            // Cancel old timer
+            _alertDismissTimer?.cancel();
+
+            // Set timer to auto-dismiss when it becomes old (> 60s)
+            int remainingSeconds = 60 - diff.inSeconds;
+            if (remainingSeconds < 5)
+              remainingSeconds = 5; // Minimum display time 5s
+
+            _alertDismissTimer = Timer(Duration(seconds: remainingSeconds), () {
+              if (mounted) {
+                setState(() {
+                  _activeOffRouteAlert = null;
+                });
+              }
+            });
+          } else {
+            // Log is old, clear alert
+            if (_activeOffRouteAlert != null) {
+              setState(() {
+                _activeOffRouteAlert = null;
+              });
+            }
+          }
+        });
+
+    // Also listen for recent list for report/debug (keep minimal logic)
+    FirebaseFirestore.instance
+        .collection('off_route_logs')
+        .orderBy('timestamp', descending: true)
+        .limit(20)
+        .snapshots()
+        .listen((snapshot) {
+          if (mounted) {
+            final now = DateTime.now();
+            final Map<String, DateTime> updatedMap = {};
+            for (var doc in snapshot.docs) {
+              final data = doc.data();
+              final busId = data['bus_id'] as String?;
+              final timestamp = data['timestamp'] as Timestamp?;
+              if (busId != null && timestamp != null) {
+                final time = timestamp.toDate();
+                if (now.difference(time).inSeconds < 60) {
+                  if (!updatedMap.containsKey(busId)) {
+                    updatedMap[busId] = time;
+                  }
+                }
+              }
+            }
+            setState(() {
+              _recentOffRoutes = updatedMap;
+            });
+          }
+        });
   }
 
   @override
   void dispose() {
+    _alertDismissTimer?.cancel();
     _tabController.dispose();
     super.dispose();
   }
@@ -64,18 +304,570 @@ class _ManagerPageState extends State<ManagerPage>
           tabs: const [
             Tab(icon: Icon(Icons.feedback), text: 'Feedback'),
             Tab(icon: Icon(Icons.person), text: 'คนขับรถ'),
+            Tab(icon: Icon(Icons.calendar_today), text: 'จัดตาราง'),
+            Tab(icon: Icon(Icons.bar_chart), text: 'รายงาน'),
           ],
         ),
       ),
-      body: TabBarView(
-        controller: _tabController,
-        children: [_buildFeedbackTab(), _buildDriverTab()],
+      body: Column(
+        children: [
+          _buildOffRouteAlertBanner(),
+          Expanded(
+            child: TabBarView(
+              controller: _tabController,
+              children: [
+                _buildFeedbackTab(),
+                _buildDriverTab(),
+                _buildScheduleTab(),
+                _buildReportTab(),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOffRouteAlertBanner() {
+    if (_activeOffRouteAlert == null) return const SizedBox.shrink();
+
+    final data = _activeOffRouteAlert!;
+    final busName = data['bus_name'] ?? 'ไม่ระบุ';
+    final dist = data['deviation_meters'] ?? 0.0;
+    final driverName = data['driver_name'];
+    final routeId = data['route_id'] ?? '-';
+
+    String message = "รถ$busName (สาย $routeId) ";
+    if (driverName != null && driverName.toString().isNotEmpty) {
+      message += "(คนขับ: $driverName) ";
+    }
+    message +=
+        "ออกนอกเส้นทาง ${double.parse(dist.toString()).toStringAsFixed(0)} ม.";
+
+    return Container(
+      margin: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Colors.red.shade700, Colors.red.shade400],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.red.withOpacity(0.4),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () {
+            // 1. Switch to Driver Tab (Index 1)
+            _tabController.animateTo(1);
+            // 2. Show detailed popup
+            _showOffRouteDetail(data);
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.2),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.warning_amber_rounded,
+                    color: Colors.white,
+                    size: 32,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        "⚠️ แจ้งเตือนด่วน!",
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 18,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        message,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          height: 1.4,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.arrow_forward_ios,
+                  color: Colors.white70,
+                  size: 16,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showOffRouteDetail(Map<String, dynamic> data) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        elevation: 10,
+        backgroundColor: Colors.white,
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.warning,
+                  color: Colors.red.shade700,
+                  size: 40,
+                ),
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                "พบรถออกนอกเส้นทาง",
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.black87,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                "กรุณาตรวจสอบสถานะคนขับและเส้นทาง",
+                style: TextStyle(fontSize: 14, color: Colors.grey.shade600),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 24),
+              _detailRow("🚌 เบอร์รถ", data['bus_name']),
+              _detailRow("🛣️ สายรถ", data['route_id']),
+              if (data['driver_name'] != null)
+                _detailRow("👨‍✈️ คนขับ", data['driver_name']),
+              _detailRow(
+                "📏 ระยะทางเบี่ยงออก",
+                "${double.parse(data['deviation_meters'].toString()).toStringAsFixed(1)} เมตร",
+              ),
+              const SizedBox(height: 24),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.red,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    elevation: 0,
+                  ),
+                  child: const Text(
+                    "กำลังดำเนินการตรวจสอบ",
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _detailRow(String label, String? value) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade200),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontWeight: FontWeight.w600,
+              color: Colors.grey.shade700,
+            ),
+          ),
+          Text(
+            value ?? '-',
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+              color: Colors.black87,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Tab 3: จัดตารางเดินรถ (Assign Routes)
+  Widget _buildScheduleTab() {
+    // Mock List of Buses (Bus 1 - 10)
+    // In real app, you might fetch this from a 'buses' collection
+    final List<String> busIds = List.generate(
+      30,
+      (index) => 'bus_${index + 1}',
+    );
+
+    // Calculate Counts & Filter
+
+    final filteredBusIds = busIds.where((busId) {
+      final isAssigned = _startSchedule[busId] != null;
+      // Filter by Search (Bus Number)
+      if (_scheduleSearch.isNotEmpty && !busId.contains(_scheduleSearch)) {
+        return false;
+      }
+      // Filter by Status
+      if (_scheduleFilter == 'assigned' && !isAssigned) return false;
+      if (_scheduleFilter == 'unassigned' && isAssigned) return false;
+
+      return true;
+    }).toList();
+
+    return Column(
+      children: [
+        // Date Header
+        Container(
+          padding: const EdgeInsets.all(16),
+          color: Colors.grey.shade100,
+          child: Column(
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () async {
+                        final picked = await showDateRangePicker(
+                          context: context,
+                          firstDate: DateTime.now(),
+                          lastDate: DateTime.now().add(
+                            const Duration(days: 365),
+                          ),
+                          initialDateRange: _selectedDateRange,
+                        );
+                        if (picked != null) {
+                          setState(() {
+                            _selectedDateRange = picked;
+                          });
+                          _loadTodaySchedule(); // Reload for start date
+                        }
+                      },
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.date_range,
+                                color: Colors.purple,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                "ระยะเวลา:",
+                                style: TextStyle(
+                                  color: Colors.purple.shade900,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            "${_selectedDateRange.start.day}/${_selectedDateRange.start.month}/${_selectedDateRange.start.year} - "
+                            "${_selectedDateRange.end.day}/${_selectedDateRange.end.month}/${_selectedDateRange.end.year}",
+                            style: const TextStyle(fontSize: 16),
+                          ),
+                          const Text(
+                            "(แตะเพื่อเปลี่ยน)",
+                            style: TextStyle(color: Colors.grey, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Reset All Schedules Button
+                  if (_startSchedule.isNotEmpty)
+                    TextButton.icon(
+                      onPressed: _clearAllSchedules,
+                      icon: const Icon(Icons.delete_forever),
+                      label: const Text("รีเซ็ตทั้งหมด"),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.red,
+                        backgroundColor: Colors.red.shade50,
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        // Search & Filter for Schedule
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          color: Colors.white,
+          child: Column(
+            children: [
+              TextField(
+                decoration: InputDecoration(
+                  hintText: 'ค้นหาเบอร์รถ...',
+                  prefixIcon: const Icon(Icons.search),
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                  suffixIcon: _scheduleSearch.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear),
+                          onPressed: () => setState(() => _scheduleSearch = ''),
+                        )
+                      : null,
+                ),
+                controller: TextEditingController(text: _scheduleSearch)
+                  ..selection = TextSelection.fromPosition(
+                    TextPosition(offset: _scheduleSearch.length),
+                  ),
+                onChanged: (value) {
+                  // Update state without resetting controller every time if possible,
+                  // but here we just set state. Controller needs to be managed or just use local var
+                  // To keep it simple in this replace, we just update state.
+                  // BUT setting controller in build is bad practice.
+                  // Let's just use onChanged and not force controller text here if consistent.
+                  setState(() => _scheduleSearch = value);
+                },
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const Text(
+                    "สถานะ: ",
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          _buildScheduleFilterChip("ทั้งหมด", "all", busIds),
+                          const SizedBox(width: 8),
+                          _buildScheduleFilterChip(
+                            "เลือกแล้ว",
+                            "assigned",
+                            busIds,
+                          ),
+                          const SizedBox(width: 8),
+                          _buildScheduleFilterChip(
+                            "ว่าง",
+                            "unassigned",
+                            busIds,
+                          ),
+                          const SizedBox(width: 8),
+                          if (_scheduleFilter != 'all' ||
+                              _scheduleSearch.isNotEmpty)
+                            TextButton.icon(
+                              onPressed: () {
+                                setState(() {
+                                  _scheduleFilter = 'all';
+                                  _scheduleSearch = '';
+                                });
+                              },
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text("รีเซ็ต"),
+                              style: TextButton.styleFrom(
+                                foregroundColor: Colors.red,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: filteredBusIds.length,
+            separatorBuilder: (context, index) => const Divider(),
+            itemBuilder: (context, index) {
+              final busId = filteredBusIds[index];
+              final currentRoute =
+                  _startSchedule[busId]; // green, red, blue, null
+
+              return ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: Colors.purple.shade50,
+                  foregroundColor: Colors.purple,
+                  child: Text(busId.split('_').last),
+                ),
+                title: Text("รถเบอร์ ${busId.split('_').last}"),
+                subtitle: Text(
+                  currentRoute == null
+                      ? "ยังไม่ระบุเส้นทาง"
+                      : "สาย: ${_currentRouteLabel(currentRoute)}",
+                  style: TextStyle(
+                    color: currentRoute == null
+                        ? Colors.grey
+                        : _getRouteColor(currentRoute),
+                  ),
+                ),
+                trailing: DropdownButton<String>(
+                  value: currentRoute,
+                  hint: const Text("เลือกสาย"),
+                  underline: Container(),
+                  items: const [
+                    DropdownMenuItem(
+                      value: "green",
+                      child: Row(
+                        children: [
+                          Icon(Icons.circle, color: Colors.green, size: 12),
+                          SizedBox(width: 8),
+                          Text("สายหน้ามอ (เขียว)"),
+                        ],
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: "red",
+                      child: Row(
+                        children: [
+                          Icon(Icons.circle, color: Colors.red, size: 12),
+                          SizedBox(width: 8),
+                          Text("สายหอพัก (แดง)"),
+                        ],
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: "blue",
+                      child: Row(
+                        children: [
+                          Icon(Icons.circle, color: Colors.blue, size: 12),
+                          SizedBox(width: 8),
+                          Text("สาย ICT (น้ำเงิน)"),
+                        ],
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: "unassigned",
+                      child: Row(
+                        children: [
+                          Icon(Icons.cancel, color: Colors.grey, size: 12),
+                          SizedBox(width: 8),
+                          Text("ยกเลิก / ไม่ระบุ"),
+                        ],
+                      ),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) {
+                      _saveSchedule(busId, value);
+                    }
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _currentRouteLabel(String? route) {
+    switch (route) {
+      case 'green':
+        return 'หน้ามอ (เขียว)';
+      case 'red':
+        return 'หอพัก (แดง)';
+      case 'blue':
+        return 'ICT (น้ำเงิน)';
+      default:
+        return '-';
+    }
+  }
+
+  Color _getRouteColor(String? route) {
+    switch (route) {
+      case 'green':
+        return Colors.green;
+      case 'red':
+        return Colors.red;
+      case 'blue':
+        return Colors.blue;
+      default:
+        return Colors.black;
+    }
+  }
+
+  Widget _buildScheduleFilterChip(
+    String label,
+    String value,
+    List<String> allBuses,
+  ) {
+    int count = 0;
+    if (value == 'all') {
+      count = allBuses.length;
+    } else if (value == 'assigned') {
+      count = allBuses.where((b) => _startSchedule[b] != null).length;
+    } else if (value == 'unassigned') {
+      count = allBuses.where((b) => _startSchedule[b] == null).length;
+    }
+
+    final isSelected = _scheduleFilter == value;
+    return ChoiceChip(
+      label: Text("$label ($count)"),
+      selected: isSelected,
+      onSelected: (selected) {
+        if (selected) setState(() => _scheduleFilter = value);
+      },
+      selectedColor: Colors.purple.shade100,
+      labelStyle: TextStyle(
+        color: isSelected ? Colors.purple.shade900 : Colors.black87,
+        fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
       ),
     );
   }
 
   /// Tab 1: รายงาน Feedback (จาก Firestore collection 'feedback')
   Widget _buildFeedbackTab() {
+    // ... (Keep existing code same)
     return Column(
       children: [
         // Search & Filter Bar
@@ -399,12 +1191,18 @@ class _ManagerPageState extends State<ManagerPage>
                     final lat = busData['lat'];
                     final lng = busData['lng'];
 
+                    // Check off-route status
+                    final isOffRoute = _recentOffRoutes.containsKey(
+                      busId.toString(),
+                    );
+
                     if (driverName.isNotEmpty) {
                       drivers.add({
                         'busId': busId,
                         'driverName': driverName,
                         'routeColor': routeColor,
                         'isActive': lat != null && lng != null,
+                        'isOffRoute': isOffRoute,
                       });
                     }
                   }
@@ -457,6 +1255,7 @@ class _ManagerPageState extends State<ManagerPage>
                   final driverName = driver['driverName'] ?? 'ไม่ระบุชื่อ';
                   final routeColor = driver['routeColor'] ?? '';
                   final isActive = driver['isActive'] ?? false;
+                  final isOffRoute = driver['isOffRoute'] ?? false;
 
                   Color routeColorValue = Colors.purple;
                   String routeName = 'ไม่ระบุ';
@@ -486,10 +1285,14 @@ class _ManagerPageState extends State<ManagerPage>
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(16),
                         side: BorderSide(
-                          color: isActive
-                              ? routeColorValue
-                              : Colors.grey.shade300,
-                          width: 2,
+                          color: isOffRoute
+                              ? const Color(0xFFFFC107) // Amber/Yellow border
+                              : (isActive
+                                    ? routeColorValue
+                                    : Colors.grey.shade300),
+                          width: isOffRoute
+                              ? 4
+                              : 2, // Thicker border for yellow
                         ),
                       ),
                       child: Padding(
@@ -539,35 +1342,80 @@ class _ManagerPageState extends State<ManagerPage>
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: routeColorValue,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(
-                                          Icons.route,
-                                          color: Colors.white,
-                                          size: 14,
+                                  Row(
+                                    children: [
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
                                         ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          'กำลังขับ $routeName',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
+                                        decoration: BoxDecoration(
+                                          color: routeColorValue,
+                                          borderRadius: BorderRadius.circular(
+                                            12,
                                           ),
                                         ),
-                                      ],
-                                    ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(
+                                              Icons.route,
+                                              color: Colors.white,
+                                              size: 14,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              'กำลังขับ $routeName',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
                                   ),
+                                  // Warning Label
+                                  if (isOffRoute)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 6.0),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.amber.shade50,
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                          border: Border.all(
+                                            color: Colors.amber.shade700,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.warning_amber_rounded,
+                                              size: 14,
+                                              color: Colors.amber.shade900,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              "ออกนอกเส้นทาง!",
+                                              style: TextStyle(
+                                                color: Colors.amber.shade900,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
                                 ],
                               ),
                             ),
@@ -1002,5 +1850,261 @@ class _ManagerPageState extends State<ManagerPage>
         ),
       ],
     );
+  }
+
+  /// Tab 4: รายงาน (Reports)
+  Widget _buildReportTab() {
+    return _ReportTabView();
+  }
+}
+
+class _ReportTabView extends StatefulWidget {
+  @override
+  State<_ReportTabView> createState() => _ReportTabViewState();
+}
+
+class _ReportTabViewState extends State<_ReportTabView> {
+  DateTime _selectedMonth = DateTime.now();
+  Map<String, int> _busUsage = {};
+  Map<String, int> _routeUsage = {};
+  bool _isLoading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchReportData();
+  }
+
+  Future<void> _fetchReportData() async {
+    setState(() => _isLoading = true);
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection('bus_operation_logs')
+          .where('year', isEqualTo: _selectedMonth.year)
+          .where('month', isEqualTo: _selectedMonth.month)
+          .get();
+
+      Map<String, Set<String>> busDays = {}; // busId -> Set of "day" strings
+      Map<String, int> routeCounts = {'green': 0, 'red': 0, 'blue': 0};
+
+      for (var doc in snapshot.docs) {
+        final data = doc.data();
+        final busId = data['bus_id']?.toString() ?? '';
+        final routeColor = data['route_color']?.toString() ?? '';
+        final day = data['day']?.toString() ?? '';
+
+        if (busId.isNotEmpty) {
+          if (!busDays.containsKey(busId)) {
+            busDays[busId] = {};
+          }
+          busDays[busId]!.add(day);
+        }
+
+        if (routeCounts.containsKey(routeColor)) {
+          routeCounts[routeColor] = routeCounts[routeColor]! + 1;
+        }
+      }
+
+      Map<String, int> busUsageFinal = {};
+      busDays.forEach((key, value) {
+        busUsageFinal[key] = value.length;
+      });
+
+      setState(() {
+        _busUsage = busUsageFinal;
+        _routeUsage = routeCounts;
+        _isLoading = false;
+      });
+    } catch (e) {
+      debugPrint("Error fetching report: $e");
+      setState(() => _isLoading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        // Month Selector
+        Container(
+          padding: const EdgeInsets.all(16),
+          color: const Color.fromARGB(255, 255, 255, 255),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                "เดือน: ${_monthName(_selectedMonth.month)} ${_selectedMonth.year + 543}",
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () async {
+                  // Simple Date Picker but only pick year/month?
+                  // Using standard picker for now, just ignore day
+                  final picked = await showDatePicker(
+                    context: context,
+                    initialDate: _selectedMonth,
+                    firstDate: DateTime(2020),
+                    lastDate: DateTime(2100),
+                    initialDatePickerMode: DatePickerMode.year,
+                  );
+                  if (picked != null) {
+                    setState(() {
+                      _selectedMonth = picked;
+                    });
+                    _fetchReportData();
+                  }
+                },
+                icon: const Icon(Icons.calendar_month),
+                label: const Text("เลือกเดือน"),
+              ),
+            ],
+          ),
+        ),
+        if (_isLoading)
+          const Expanded(child: Center(child: CircularProgressIndicator()))
+        else
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildSectionHeader("📊 สถิติสายรถ (จำนวนเที่ยว)"),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      _buildStatCard(
+                        "สายหน้ามอ",
+                        Colors.green,
+                        _routeUsage['green'] ?? 0,
+                      ),
+                      _buildStatCard(
+                        "สายหอพัก",
+                        Colors.red,
+                        _routeUsage['red'] ?? 0,
+                      ),
+                      _buildStatCard(
+                        "สาย ICT",
+                        Colors.blue,
+                        _routeUsage['blue'] ?? 0,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 30),
+                  _buildSectionHeader("🚌 การใช้งานรถ (จำนวนวันวิ่ง)"),
+                  const SizedBox(height: 10),
+                  if (_busUsage.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(20),
+                      child: Center(
+                        child: Text(
+                          "ไม่มีข้อมูลการใช้งานในเดือนนี้",
+                          style: TextStyle(color: Colors.grey),
+                        ),
+                      ),
+                    )
+                  else
+                    ..._busUsage.entries.map((e) {
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          leading: const Icon(
+                            Icons.directions_bus,
+                            color: Colors.purple,
+                          ),
+                          title: Text(
+                            "รถเบอร์ ${e.key.replaceAll('bus_', '')}",
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.purple.shade100,
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            child: Text(
+                              "${e.value} วัน",
+                              style: TextStyle(
+                                color: Colors.purple.shade900,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildSectionHeader(String title) {
+    return Text(
+      title,
+      style: const TextStyle(
+        fontSize: 18,
+        fontWeight: FontWeight.bold,
+        color: Colors.black87,
+      ),
+    );
+  }
+
+  Widget _buildStatCard(String title, Color color, int count) {
+    return Expanded(
+      child: Card(
+        elevation: 3,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        color: color.withOpacity(0.1),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 20),
+          child: Column(
+            children: [
+              Text(
+                count.toString(),
+                style: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.bold,
+                  color: color,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                title,
+                style: TextStyle(
+                  color: color.withOpacity(0.8),
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _monthName(int month) {
+    const months = [
+      "มกราคม",
+      "กุมภาพันธ์",
+      "มีนาคม",
+      "เมษายน",
+      "พฤษภาคม",
+      "มิถุนายน",
+      "กรกฎาคม",
+      "สิงหาคม",
+      "กันยายน",
+      "ตุลาคม",
+      "พฤศจิกายน",
+      "ธันวาคม",
+    ];
+    return months[month - 1];
   }
 }

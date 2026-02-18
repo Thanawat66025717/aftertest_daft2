@@ -1,5 +1,6 @@
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:vibration/vibration.dart';
+import 'package:flutter/material.dart'; // Needed for Color
 
 /// Service สำหรับจัดการ Push Notification และ Vibration
 class NotificationService {
@@ -58,6 +59,7 @@ class NotificationService {
     required String busName,
     required double distanceMeters,
     int? etaSeconds,
+    String? title,
   }) async {
     if (!_initialized) await initialize();
 
@@ -88,7 +90,46 @@ class NotificationService {
       body += ' (${formatEta(etaSeconds)})';
     }
 
-    await _notifications.show(1, '🚌 รถบัสใกล้ถึงแล้ว!', body, details);
+    await _notifications.show(
+      1,
+      title ?? '🚌 รถบัสใกล้ถึงแล้ว!',
+      body,
+      details,
+    );
+  }
+
+  /// แสดง Notification ทั่วไป (Generic)
+  static Future<void> showNotification({
+    required int id,
+    required String title,
+    required String body,
+    String? payload,
+  }) async {
+    if (!_initialized) await initialize();
+
+    const androidDetails = AndroidNotificationDetails(
+      'bus_alert_channel',
+      'Bus Status Alerts',
+      channelDescription: 'แจ้งเตือนสถานะรถบัส (เช่น ออกนอกเส้นทาง)',
+      importance: Importance.high,
+      priority: Priority.high,
+      playSound: true,
+      enableVibration: true,
+      color: Color(0xFFFF3859),
+    );
+
+    const iosDetails = DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    );
+
+    const details = NotificationDetails(
+      android: androidDetails,
+      iOS: iosDetails,
+    );
+
+    await _notifications.show(id, title, body, details, payload: payload);
   }
 
   /// สั่นเตือน
@@ -104,12 +145,14 @@ class NotificationService {
     required String busName,
     required double distanceMeters,
     int? etaSeconds,
+    String? title,
   }) async {
     await Future.wait([
       showBusNearbyNotification(
         busName: busName,
         distanceMeters: distanceMeters,
         etaSeconds: etaSeconds,
+        title: title,
       ),
       vibrate(),
     ]);

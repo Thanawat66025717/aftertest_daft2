@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'upbus-page.dart'; // ตรวจสอบว่าชื่อไฟล์นี้ตรงกับของคุณนะครับ
 
 class ChangeRoutePage extends StatefulWidget {
@@ -41,6 +42,10 @@ class _ChangeRoutePageState extends State<ChangeRoutePage> {
     },
   ];
 
+  // Schedule Data
+  Map<String, String> _todaySchedule = {};
+  bool _isLoadingSchedule = true;
+
   @override
   void initState() {
     super.initState();
@@ -49,6 +54,9 @@ class _ChangeRoutePageState extends State<ChangeRoutePage> {
 
     // 2. ฟังค่าจาก Firebase
     _listenToBusStatusRealtime();
+
+    // 3. โหลดตารางเดินรถวันนี้
+    _fetchTodaySchedule();
   }
 
   // ฟังก์ชันโหลดชื่อจากเครื่อง
@@ -65,6 +73,35 @@ class _ChangeRoutePageState extends State<ChangeRoutePage> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _showDriverNameDialog();
       });
+    }
+  }
+
+  Future<void> _fetchTodaySchedule() async {
+    final now = DateTime.now();
+    final dateStr = "${now.year}-${now.month}-${now.day}";
+    try {
+      final snapshot = await FirebaseFirestore.instance
+          .collection('bus_schedule')
+          .doc(dateStr)
+          .get();
+
+      if (mounted) {
+        setState(() {
+          _isLoadingSchedule = false;
+          if (snapshot.exists && snapshot.data() != null) {
+            _todaySchedule.clear();
+            snapshot.data()!.forEach((key, value) {
+              // key = bus_id, value = route (green/red/blue)
+              if (key.startsWith('bus_')) {
+                _todaySchedule[key] = value.toString();
+              }
+            });
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint("Error fetching schedule: $e");
+      if (mounted) setState(() => _isLoadingSchedule = false);
     }
   }
 
@@ -264,6 +301,25 @@ class _ChangeRoutePageState extends State<ChangeRoutePage> {
 
       await refSimple.update(updateData);
 
+      // --- New: Save Log for Reporting ---
+      try {
+        final now = DateTime.now();
+        // Use YYYY-MM document ID structure or just auto-id
+        await FirebaseFirestore.instance.collection('bus_operation_logs').add({
+          "bus_id": _selectedBus,
+          "driver_name": _driverName,
+          "route_color": _selectedRoute,
+          "route_name": _getRouteName(_selectedRoute!),
+          "timestamp": FieldValue.serverTimestamp(),
+          "year": now.year,
+          "month": now.month,
+          "day": now.day,
+        });
+      } catch (logErr) {
+        print("Error logging bus operation: $logErr");
+      }
+      // ------------------------------------
+
       if (mounted) {
         // *** แก้ตรงนี้: ใช้ pushAndRemoveUntil เพื่อป้องกันจอดำ ***
         Navigator.pushAndRemoveUntil(
@@ -379,243 +435,280 @@ class _ChangeRoutePageState extends State<ChangeRoutePage> {
       ),
       body: _driverName == null
           ? const Center(child: CircularProgressIndicator())
-          : SingleChildScrollView(
-              child: Column(
-                children: [
-                  const SizedBox(height: 20),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: Card(
-                      elevation: 4,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(15),
-                      ),
-                      child: ListTile(
-                        contentPadding: const EdgeInsets.all(16),
-                        leading: CircleAvatar(
-                          backgroundColor: Colors.purple[50],
-                          radius: 30,
-                          child: const Icon(
-                            Icons.person,
-                            color: Colors.purple,
-                            size: 30,
-                          ),
+          : RefreshIndicator(
+              onRefresh: _fetchTodaySchedule,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                child: Column(
+                  children: [
+                    const SizedBox(height: 20),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: Card(
+                        elevation: 4,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(15),
                         ),
-                        title: const Text(
-                          "สวัสดีคนขับ",
-                          style: TextStyle(fontSize: 14, color: Colors.grey),
-                        ),
-                        subtitle: Text(
-                          _driverName!,
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.purple[800],
+                        child: ListTile(
+                          contentPadding: const EdgeInsets.all(16),
+                          leading: CircleAvatar(
+                            backgroundColor: Colors.purple[50],
+                            radius: 30,
+                            child: const Icon(
+                              Icons.person,
+                              color: Colors.purple,
+                              size: 30,
+                            ),
                           ),
-                        ),
-                        trailing: IconButton(
-                          icon: const Icon(
-                            Icons.edit_note,
-                            color: Colors.purple,
+                          title: const Text(
+                            "สวัสดีคนขับ",
+                            style: TextStyle(fontSize: 14, color: Colors.grey),
                           ),
-                          onPressed: _showDriverNameDialog,
-                          tooltip: "แก้ไขชื่อ",
+                          subtitle: Text(
+                            _driverName!,
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.purple[800],
+                            ),
+                          ),
+                          trailing: IconButton(
+                            icon: const Icon(
+                              Icons.edit_note,
+                              color: Colors.purple,
+                            ),
+                            onPressed: _showDriverNameDialog,
+                            tooltip: "แก้ไขชื่อ",
+                          ),
                         ),
                       ),
                     ),
-                  ),
 
-                  Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          "🚌 เลือกรถที่จะขับ",
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
+                    Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            "🚌 เลือกรถที่จะขับ",
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 10),
+                          const SizedBox(height: 10),
 
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 15),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.grey.shade300),
-                          ),
-                          child: DropdownButtonHideUnderline(
-                            child: DropdownButton<String>(
-                              value: _selectedBus,
-                              hint: const Text("-- กรุณาเลือกรถ --"),
-                              isExpanded: true,
-                              items: _allBusIds.map((busId) {
-                                String? currentDriver = _busStatus[busId];
-                                bool isOccupied =
-                                    currentDriver != null &&
-                                    currentDriver.isNotEmpty;
-                                bool isMine = currentDriver == _driverName;
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 15),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.grey.shade300),
+                            ),
+                            child: DropdownButtonHideUnderline(
+                              child: DropdownButton<String>(
+                                value: _selectedBus,
+                                hint: Text(
+                                  _isLoadingSchedule
+                                      ? "กำลังโหลดตารางเดินรถ..."
+                                      : (_todaySchedule.isEmpty
+                                            ? "ไม่มีตารางเดินรถวันนี้"
+                                            : "-- กรุณาเลือกรถ --"),
+                                ),
+                                disabledHint: Text(
+                                  _isLoadingSchedule
+                                      ? "กำลังโหลดตารางเดินรถ..."
+                                      : "ไม่มีรถว่างให้เลือก",
+                                ),
+                                isExpanded: true,
+                                items: _todaySchedule.keys.map((busId) {
+                                  String? currentDriver = _busStatus[busId];
+                                  bool isOccupied =
+                                      currentDriver != null &&
+                                      currentDriver.isNotEmpty;
+                                  bool isMine = currentDriver == _driverName;
+                                  // String routeForBus = _todaySchedule[busId] ?? ""; // check route if needed
 
-                                return DropdownMenuItem<String>(
-                                  value: busId,
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        isOccupied
-                                            ? (isMine
-                                                  ? Icons.person_pin
-                                                  : Icons.lock)
-                                            : Icons.check_circle_outline,
-                                        color: isOccupied
-                                            ? (isMine
-                                                  ? Colors.blue
-                                                  : Colors.red)
-                                            : Colors.green,
-                                        size: 20,
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: Text.rich(
-                                          TextSpan(
-                                            children: [
-                                              TextSpan(
-                                                text: _formatBusName(busId),
-                                              ),
-                                              TextSpan(
-                                                text: isOccupied
-                                                    ? (isMine
-                                                          ? " (คุณขับอยู่ ✅)"
-                                                          : " ($currentDriver ❌)")
-                                                    : " (ว่าง)",
-                                                style: TextStyle(
-                                                  color: isOccupied
-                                                      ? (isMine
-                                                            ? Colors.blue
-                                                            : Colors.red)
-                                                      : Colors.green,
-                                                  fontWeight: isOccupied
-                                                      ? FontWeight.bold
-                                                      : FontWeight.normal,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
+                                  return DropdownMenuItem<String>(
+                                    value: busId,
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          isOccupied
+                                              ? (isMine
+                                                    ? Icons.person_pin
+                                                    : Icons.lock)
+                                              : Icons.check_circle_outline,
+                                          color: isOccupied
+                                              ? (isMine
+                                                    ? Colors.blue
+                                                    : Colors.red)
+                                              : Colors.green,
+                                          size: 20,
                                         ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                              onChanged: (val) =>
-                                  setState(() => _selectedBus = val),
-                            ),
-                          ),
-                        ),
-
-                        const SizedBox(height: 20),
-                        const Text(
-                          "🎨 วันนี้วิ่งสายสีอะไร?",
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 15),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.grey.shade300),
-                          ),
-                          child: DropdownButtonHideUnderline(
-                            child: DropdownButton<String>(
-                              value: _selectedRoute,
-                              hint: const Text("-- เลือกสายการเดินรถ --"),
-                              isExpanded: true,
-                              items: _routeList.map((route) {
-                                return DropdownMenuItem<String>(
-                                  value: route['value'],
-                                  child: Row(
-                                    children: [
-                                      CircleAvatar(
-                                        backgroundColor: route['color'],
-                                        radius: 8,
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Text(route['name']),
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                              onChanged: (val) =>
-                                  setState(() => _selectedRoute = val),
-                            ),
-                          ),
-                        ),
-
-                        const SizedBox(height: 40),
-
-                        SizedBox(
-                          width: double.infinity,
-                          height: 50,
-                          child: ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.purple[700],
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            onPressed: _submitData,
-                            icon: const Icon(Icons.save, color: Colors.white),
-                            label: const Text(
-                              "ยืนยัน / เริ่มงาน",
-                              style: TextStyle(
-                                fontSize: 18,
-                                color: Colors.white,
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Text.rich(
+                                            TextSpan(
+                                              children: [
+                                                TextSpan(
+                                                  text: _formatBusName(busId),
+                                                ),
+                                                TextSpan(
+                                                  text: isOccupied
+                                                      ? (isMine
+                                                            ? " (คุณขับอยู่ ✅)"
+                                                            : " ($currentDriver ❌)")
+                                                      : " (ว่าง)",
+                                                  style: TextStyle(
+                                                    color: isOccupied
+                                                        ? (isMine
+                                                              ? Colors.blue
+                                                              : Colors.red)
+                                                        : Colors.green,
+                                                    fontWeight: isOccupied
+                                                        ? FontWeight.bold
+                                                        : FontWeight.normal,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }).toList(),
+                                onChanged: (val) {
+                                  setState(() {
+                                    _selectedBus = val;
+                                    // Auto-select route from schedule
+                                    if (val != null &&
+                                        _todaySchedule.containsKey(val)) {
+                                      _selectedRoute = _todaySchedule[val];
+                                    }
+                                  });
+                                },
                               ),
                             ),
                           ),
-                        ),
 
-                        const SizedBox(height: 15),
+                          const SizedBox(height: 20),
+                          const Text(
+                            "🎨 วันนี้วิ่งสายสีอะไร? (ระบบเลือกให้อัตโนมัติ)",
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 15),
+                            decoration: BoxDecoration(
+                              color: Colors
+                                  .grey
+                                  .shade200, // Gray out to indicate read-only
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.grey.shade300),
+                            ),
+                            child: DropdownButtonHideUnderline(
+                              child: DropdownButton<String>(
+                                value: _selectedRoute,
+                                hint: const Text("-- รอเลือกเบอร์รถ --"),
+                                isExpanded: true,
+                                // Disable user interaction by passing null to onChanged (or valid list but ignore change? better to disable)
+                                // Actually to make it look disabled but show value, onChanged must be null
+                                onChanged: null,
+                                icon: const Icon(
+                                  Icons.lock,
+                                  size: 16,
+                                  color: Colors.grey,
+                                ),
+                                items: _routeList.map((route) {
+                                  return DropdownMenuItem<String>(
+                                    value: route['value'],
+                                    child: Row(
+                                      children: [
+                                        CircleAvatar(
+                                          backgroundColor: route['color'],
+                                          radius: 8,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Text(
+                                          route['name'],
+                                          style: const TextStyle(
+                                            color: Colors.black87,
+                                          ), // Ensure visible text
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ),
+                          ),
 
-                        if (_selectedBus != null)
+                          const SizedBox(height: 40),
+
                           SizedBox(
                             width: double.infinity,
                             height: 50,
-                            child: OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                side: const BorderSide(
-                                  color: Colors.red,
-                                  width: 2,
-                                ),
+                            child: ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.purple[700],
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(12),
                                 ),
                               ),
-                              onPressed: _releaseBus,
-                              icon: const Icon(
-                                Icons.stop_circle_outlined,
-                                color: Colors.red,
-                              ),
+                              onPressed: _submitData,
+                              icon: const Icon(Icons.save, color: Colors.white),
                               label: const Text(
-                                "เลิกงาน / พักรถ (คืนสถานะว่าง)",
+                                "ยืนยัน / เริ่มงาน",
                                 style: TextStyle(
-                                  fontSize: 16,
-                                  color: Colors.red,
-                                  fontWeight: FontWeight.bold,
+                                  fontSize: 18,
+                                  color: Colors.white,
                                 ),
                               ),
                             ),
                           ),
-                      ],
+
+                          const SizedBox(height: 15),
+
+                          if (_selectedBus != null)
+                            SizedBox(
+                              width: double.infinity,
+                              height: 50,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  side: const BorderSide(
+                                    color: Colors.red,
+                                    width: 2,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: _releaseBus,
+                                icon: const Icon(
+                                  Icons.stop_circle_outlined,
+                                  color: Colors.red,
+                                ),
+                                label: const Text(
+                                  "เลิกงาน / พักรถ (คืนสถานะว่าง)",
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    color: Colors.red,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
     );

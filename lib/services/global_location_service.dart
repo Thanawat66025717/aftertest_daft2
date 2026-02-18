@@ -4,6 +4,9 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart'; // Add this import
+import 'dart:convert'; // For jsonDecode
+import 'package:flutter/services.dart' show rootBundle; // For loading assets
 import '../models/bus_model.dart';
 import 'notification_service.dart';
 import 'route_service.dart';
@@ -33,6 +36,10 @@ class GlobalLocationService extends ChangeNotifier {
   final Map<String, int> _lastAlertStage =
       {}; // เก็บระดับการแจ้งเตือนล่าสุดของแต่ละคัน (0=ยังไม่แจ้ง, 1=5นาที, 2=3นาที, 3=1นาที, 4=ถึงแล้ว)
 
+  // Off-Route Detection
+  Map<String, List<LatLng>> _routePaths = {}; // Cached route paths
+  static const double _offRouteThresholdMeters = 50.0;
+
   // Subscriptions
   StreamSubscription? _busSubscription;
   StreamSubscription<Position>? _positionSubscription;
@@ -60,6 +67,7 @@ class GlobalLocationService extends ChangeNotifier {
 
     await NotificationService.initialize();
     await _fetchBusStops();
+    await _loadRoutePaths(); // Load route paths for off-route detection
     _listenToBusLocation();
     await _startLocationTracking();
 
@@ -171,6 +179,7 @@ class GlobalLocationService extends ChangeNotifier {
       }
 
       _buses = newBuses;
+      _checkOffRouteStatus(); // Check for deviation
       _updateClosestBus();
       notifyListeners();
     });
@@ -218,24 +227,117 @@ class GlobalLocationService extends ChangeNotifier {
         );
   }
 
+  /// แมป routeColor ของรถ → key ของ _routePaths
+  List<LatLng>? _getRoutePathForColor(String routeColor) {
+    final c = routeColor.toLowerCase();
+    if (c.contains('green') || c.contains('เขียว')) {
+      return _routePaths['S1'];
+    } else if (c.contains('red') || c.contains('แดง')) {
+      return _routePaths['S2'];
+    } else if (c.contains('blue') ||
+        c.contains('น้ำเงิน') ||
+        c.contains('ict')) {
+      return _routePaths['S3'];
+    }
+    return null;
+  }
+
+  /// แมป route_id ของป้าย → key ของ _routePaths
+  List<LatLng>? _getRoutePathForStopRouteId(String? routeId) {
+    if (routeId == null) return null;
+    final r = routeId.toLowerCase();
+    if (r.contains('green') || r.contains('s1') || r.contains('เขียว')) {
+      return _routePaths['S1'];
+    } else if (r.contains('red') || r.contains('s2') || r.contains('แดง')) {
+      return _routePaths['S2'];
+    } else if (r.contains('blue') ||
+        r.contains('s3') ||
+        r.contains('น้ำเงิน') ||
+        r.contains('ict')) {
+      return _routePaths['S3'];
+    }
+    return null;
+  }
+
   /// คำนวณรถที่ใกล้ที่สุดและแจ้งเตือน
   Future<void> _updateClosestBus() async {
     if (_buses.isEmpty || _userPosition == null) return;
 
     final Distance distance = const Distance();
+
+    // 1. หาป้ายที่ใกล้ตัวเราที่สุด (เพื่อดู Context ว่าเราอยู่ที่ป้ายหรือเปล่า)
+    Map<String, dynamic>? closestStopToUser;
+    double userDistToClosestStop = double.infinity;
+    String closestStopName = "ไม่ทราบชื่อ";
+
+    if (_allBusStops.isNotEmpty) {
+      for (var stop in _allBusStops) {
+        final stopPos = LatLng(stop['lat'], stop['long']);
+        // ใช้ระยะทางจริง (Route Distance) ถ้าทำได้
+        final d = _distanceToStop(stopPos, stop['route_id']?.toString());
+        if (d < userDistToClosestStop) {
+          userDistToClosestStop = d;
+          closestStopToUser = stop;
+        }
+      }
+      if (closestStopToUser != null) {
+        closestStopName = closestStopToUser['name'].toString();
+      }
+    }
+
+    // 2. เช็คว่า "เราอยู่ที่ป้ายไหม?" (ระยะห่างตามถนน <= 50 เมตร)
+    // แต่ตอนนี้เราจะใช้ closestStopToUser เป็น target หลักในการแจ้งเตือนเสมอ
+    // ถ้าเราอยู่ใกล้ป้าย (< 50m) ก็ถือว่ารอที่ป้าย
+    final bool isUserAtStop =
+        closestStopToUser != null &&
+        userDistToClosestStop <= _stopProximityMeters;
+
     List<Bus> busesWithDistance = [];
 
     for (final bus in _buses) {
-      double? roadDist = await RouteService.getRoadDistance(
-        _userPosition!,
-        bus.position,
-      );
-      double dist =
-          roadDist ??
-          distance.as(LengthUnit.Meter, _userPosition!, bus.position);
-      busesWithDistance.add(bus.copyWithDistance(dist));
+      // คำนวณระยะทางสำหรับรถคันนี้
+      double distToTarget;
+
+      // เราต้องใช้ Route Path ของรถคันนั้นๆ ในการวัดระยะเสมอ
+      final routePath = _getRoutePathForColor(bus.routeColor);
+
+      if (closestStopToUser != null) {
+        // กรณีใหม่: ยึด "ป้ายที่ใกล้ที่สุด" เป็นหลักเสมอ
+        // วัดระยะ "รถ -> ป้ายที่ใกล้ที่สุด"
+        final stopPos = LatLng(
+          closestStopToUser['lat'],
+          closestStopToUser['long'],
+        );
+
+        double? polyDist;
+        if (routePath != null && routePath.length >= 2) {
+          polyDist = RouteService.getPolylineDistance(
+            bus.position,
+            stopPos,
+            routePath,
+          );
+        }
+        distToTarget =
+            polyDist ?? distance.as(LengthUnit.Meter, bus.position, stopPos);
+      } else {
+        // กรณีสำรอง: หาป้ายไม่เจอจริงๆ ค่อยวัด "รถ -> เรา"
+        double? polyDist;
+        if (routePath != null && routePath.length >= 2) {
+          polyDist = RouteService.getPolylineDistance(
+            _userPosition!,
+            bus.position,
+            routePath,
+          );
+        }
+        distToTarget =
+            polyDist ??
+            distance.as(LengthUnit.Meter, _userPosition!, bus.position);
+      }
+
+      busesWithDistance.add(bus.copyWithDistance(distToTarget));
     }
 
+    // เรียงลำดับตามระยะทางที่คำนวณได้
     busesWithDistance.sort(
       (a, b) => (a.distanceToUser ?? double.infinity).compareTo(
         b.distanceToUser ?? double.infinity,
@@ -245,76 +347,55 @@ class GlobalLocationService extends ChangeNotifier {
     _buses = busesWithDistance;
     _closestBus = busesWithDistance.isNotEmpty ? busesWithDistance.first : null;
 
-    // แจ้งเตือนถ้าเปิดไว้
+    // --- แจ้งเตือน (Notification) ---
     if (_notifyEnabled) {
       Bus? targetBus;
 
-      // กรณีมีการเลือกจุดหมาย (Destination Set)
+      // Logic การเลือก Target Bus (เหมือนเดิม แต่ใช้ list ที่คำนวณระยะใหม่แล้ว)
       if (_destinationName != null &&
           _destinationRouteId != null &&
           destinationPosition != null) {
-        final destPos = destinationPosition!;
-
-        // 1. กรองเฉพาะสายที่ถูกต้อง
+        final targetId = _destinationRouteId!.trim().toLowerCase();
         var candidateBuses = busesWithDistance.where((b) {
-          return b.routeId.toLowerCase() == _destinationRouteId!.toLowerCase();
+          final busRouteId = b.routeId.trim().toLowerCase();
+          return busRouteId.contains(targetId) || targetId.contains(busRouteId);
         }).toList();
 
-        // 2. กรองเฉพาะรถที่ "กำลังเข้าหา" (Approaching)
         Bus? approachingBus;
         double minDistance = double.infinity;
+        final destPos = destinationPosition!;
 
         for (var bus in candidateBuses) {
-          // ระยะห่างจากรถถึง "จุดหมายปลายทาง" (ไม่ใช่ถึงตัวเรา)
-          // เพื่อดูว่ามันวิ่งเข้าหาจุดหมายหรือไม่
           double distToDest = distance.as(
             LengthUnit.Meter,
             bus.position,
             destPos,
           );
-
           if (_prevDistToDest.containsKey(bus.id)) {
             double prevDist = _prevDistToDest[bus.id]!;
-            // ถ้า distance ลดลง หรือเท่าเดิม (รถติด/จอดรับ) -> ถือว่ามาถูกทาง
-            // ถ้า distance เพิ่มขึ้น -> วิ่งหนี -> ไม่เอา
             if (distToDest <= prevDist) {
-              // เป็นรถที่น่าสนใจ
-              // เลือกคันที่ใกล้ตัวเราที่สุดจากกลุ่มนี้
               if ((bus.distanceToUser ?? double.infinity) < minDistance) {
                 minDistance = bus.distanceToUser ?? double.infinity;
                 approachingBus = bus;
               }
-            } else {
-              debugPrint(
-                "🚌 [Skip] Bus ${bus.id} is moving away (Diff: ${distToDest - prevDist}m)",
-              );
             }
           } else {
-            // ยังไม่มีประวัติ (เพิ่งเริ่ม) -> เก็บค่าไว้ก่อน แต่ยังไม่ฟันธง (รอรอบหน้า)
-            // หรือจะยอมให้ผ่านไปก่อนก็ได้ในรอบแรก แต่เพื่อให้ชัวร์ รอ update หน้าดีกว่า
-            debugPrint(
-              "⏳ [Wait] Initializing direction allow for bus ${bus.id}",
-            );
-            // Allow first time to prevent delay feeling? Let's allow if close.
             if ((bus.distanceToUser ?? double.infinity) < minDistance) {
               minDistance = bus.distanceToUser ?? double.infinity;
               approachingBus = bus;
             }
           }
-
-          // อัพเดตประวัติ
           _prevDistToDest[bus.id] = distToDest;
         }
-
         targetBus = approachingBus;
       } else if (_selectedNotifyRouteId != null) {
-        // กรณีเลือกสาย แต่ไม่ได้เลือกจุดหมาย
-        final filteredBuses = busesWithDistance
-            .where((b) => b.routeId == _selectedNotifyRouteId)
-            .toList();
+        final targetId = _selectedNotifyRouteId!.trim().toLowerCase();
+        final filteredBuses = busesWithDistance.where((b) {
+          final busRouteId = b.routeId.trim().toLowerCase();
+          return busRouteId.contains(targetId) || targetId.contains(busRouteId);
+        }).toList();
         targetBus = filteredBuses.isNotEmpty ? filteredBuses.first : null;
       } else {
-        // กรณีเลือก "ทุกสาย"
         targetBus = _closestBus;
       }
 
@@ -324,36 +405,65 @@ class GlobalLocationService extends ChangeNotifier {
         final busId = targetBus.id;
         final lastStage = _lastAlertStage[busId] ?? 0;
 
-        // Stage 4: ถึงแล้ว (<= 250m)
+        // เตรียม Context ข้อความ
+        String contextMsg;
+        if (closestStopToUser != null) {
+          // แจ้งเตือนโดยอ้างอิงชื่อป้ายเสมอ
+          contextMsg = "ป้าย$closestStopName";
+          if (!isUserAtStop) {
+            // ถ้าตัวเราไม่ได้อยู่ที่ป้าย (ห่าง > 50m) ให้วงเล็บเพิ่ม
+            contextMsg += " (ป้ายใกล้คุณ)";
+          }
+        } else {
+          // หาป้ายไม่เจอจริงๆ
+          contextMsg = "คุณ";
+        }
+
+        // เช็ค Stage การแจ้งเตือน
         if (targetDist <= _alertDistanceMeters) {
           if (lastStage < 4) {
             _triggerAlert(
               targetBus,
               targetDist,
               etaSeconds,
-              "รถใกล้มาถึงแล้ว!",
+              contextMsg,
+              isUserAtStop,
             );
             _lastAlertStage[busId] = 4;
           }
-        }
-        // Stage 3: < 1 นาที (60s)
-        else if (etaSeconds <= 60) {
+        } else if (etaSeconds <= 60) {
           if (lastStage < 3) {
-            _triggerAlert(targetBus, targetDist, etaSeconds, "อีก 1 นาทีจะถึง");
+            _triggerAlert(
+              targetBus,
+              targetDist,
+              etaSeconds,
+              contextMsg,
+              isUserAtStop,
+            );
             _lastAlertStage[busId] = 3;
           }
-        }
-        // Stage 2: < 3 นาที (180s)
-        else if (etaSeconds <= 180) {
+        } else if (etaSeconds <= 180) {
+          // 3 นาที
           if (lastStage < 2) {
-            _triggerAlert(targetBus, targetDist, etaSeconds, "อีก 3 นาทีจะถึง");
+            _triggerAlert(
+              targetBus,
+              targetDist,
+              etaSeconds,
+              contextMsg,
+              isUserAtStop,
+            );
             _lastAlertStage[busId] = 2;
           }
-        }
-        // Stage 1: < 5 นาที (300s)
-        else if (etaSeconds <= 300) {
+        } else if (etaSeconds <= 300) {
+          // 5 นาที
           if (lastStage < 1) {
-            _triggerAlert(targetBus, targetDist, etaSeconds, "อีก 5 นาทีจะถึง");
+            _triggerAlert(
+              targetBus,
+              targetDist,
+              etaSeconds,
+              contextMsg,
+              isUserAtStop,
+            );
             _lastAlertStage[busId] = 1;
           }
         }
@@ -367,16 +477,65 @@ class GlobalLocationService extends ChangeNotifier {
     Bus bus,
     double dist,
     int eta,
-    String msgPrefix,
+    String locationContext,
+    bool isAtStop,
   ) async {
-    await NotificationService.alertBusNearby(
-      busName: "${bus.name} ($msgPrefix)",
-      distanceMeters: dist,
-      etaSeconds: eta,
+    String colorName = "รถ";
+    final rId = bus.routeId.toLowerCase();
+    if (rId.contains("green"))
+      colorName = "สีเขียว";
+    else if (rId.contains("red"))
+      colorName = "สีแดง";
+    else if (rId.contains("blue"))
+      colorName = "สีน้ำเงิน";
+    else if (rId.contains("purple"))
+      colorName = "สีม่วง";
+
+    // Format Title
+    String title = "🚌 รถ$colorName กำลังมา!";
+
+    // Format Body
+    String timeText = (eta <= 0 || dist < 50)
+        ? "ถึงแล้ว"
+        : "อีก ${NotificationService.formatEta(eta)}";
+
+    String body;
+    if (dist < 50) {
+      body = isAtStop ? "รถแวะจอดที่$locationContext แล้ว" : "รถถึงตัวคุณแล้ว";
+    } else {
+      body = "$timeText จะถึง$locationContext";
+    }
+
+    if (_destinationName != null) {
+      body += " (ไป: $_destinationName)";
+    }
+
+    // เรียกใช้ showNotification โดยตรงเพื่อให้ Custom Body ได้เต็มที่
+    await NotificationService.showNotification(
+      id: bus.id.hashCode,
+      title: title,
+      body: "$body (ห่าง ${dist.toStringAsFixed(0)} ม.)",
+      payload: "bus_${bus.id}",
     );
-    debugPrint(
-      "🔔 Alert: $msgPrefix - ${bus.name} (${dist.toStringAsFixed(0)} m)",
-    );
+    await NotificationService.vibrate();
+
+    debugPrint("🔔 Alert: $title - $body");
+  }
+
+  /// คำนวณระยะทางไปยังป้ายรถตาม polyline (ถ้ามี route path)
+  double _distanceToStop(LatLng stopPos, String? routeId) {
+    final Distance distance = const Distance();
+    final routePath = _getRoutePathForStopRouteId(routeId);
+    if (routePath != null && routePath.length >= 2) {
+      final polyDist = RouteService.getPolylineDistance(
+        _userPosition!,
+        stopPos,
+        routePath,
+      );
+      if (polyDist != null) return polyDist;
+    }
+    // Fallback เป็น Haversine
+    return distance.as(LengthUnit.Meter, _userPosition!, stopPos);
   }
 
   /// คำนวณหาป้ายที่ใกล้ที่สุด
@@ -384,13 +543,12 @@ class GlobalLocationService extends ChangeNotifier {
     if (_userPosition == null) return "รอ GPS...";
     if (_allBusStops.isEmpty) return "ไม่มีข้อมูลป้าย";
 
-    final Distance distance = const Distance();
     double closestDist = double.infinity;
     String? closestName;
 
     for (var stop in _allBusStops) {
       final stopPos = LatLng(stop['lat'], stop['long']);
-      final dist = distance.as(LengthUnit.Meter, _userPosition!, stopPos);
+      final dist = _distanceToStop(stopPos, stop['route_id']?.toString());
       if (dist < closestDist) {
         closestDist = dist;
         closestName = stop['name'];
@@ -405,13 +563,12 @@ class GlobalLocationService extends ChangeNotifier {
   Map<String, dynamic>? findClosestStop() {
     if (_userPosition == null || _allBusStops.isEmpty) return null;
 
-    final Distance distance = const Distance();
     double closestDist = double.infinity;
     Map<String, dynamic>? closestStop;
 
     for (var stop in _allBusStops) {
       final stopPos = LatLng(stop['lat'], stop['long']);
-      final dist = distance.as(LengthUnit.Meter, _userPosition!, stopPos);
+      final dist = _distanceToStop(stopPos, stop['route_id']?.toString());
       if (dist < closestDist) {
         closestDist = dist;
         closestStop = stop;
@@ -421,7 +578,147 @@ class GlobalLocationService extends ChangeNotifier {
     return closestStop;
   }
 
+  // --- Off-Route Detection Logic ---
+
+  Future<void> _loadRoutePaths() async {
+    try {
+      _routePaths['S1'] = await _parseGeoJsonToPoints(
+        'assets/data/bus_route1.geojson',
+      );
+      _routePaths['S1-AM'] = await _parseGeoJsonToPoints(
+        'assets/data/bus_route1_pm2.geojson',
+      );
+      _routePaths['S1-PM'] = _routePaths['S1']!;
+      _routePaths['S2'] = await _parseGeoJsonToPoints(
+        'assets/data/bus_route2.geojson',
+      );
+      _routePaths['S3'] = await _parseGeoJsonToPoints(
+        'assets/data/bus_route3.geojson',
+      );
+      debugPrint("✅ Route paths loaded for off-route detection.");
+    } catch (e) {
+      debugPrint("❌ Error loading route paths: $e");
+    }
+  }
+
+  Future<List<LatLng>> _parseGeoJsonToPoints(String assetPath) async {
+    String data = await rootBundle.loadString(assetPath);
+    var jsonResult = jsonDecode(data);
+    List<LatLng> points = [];
+
+    var features = jsonResult['features'] as List;
+    for (var feature in features) {
+      var geometry = feature['geometry'];
+      if (geometry['type'] == 'LineString') {
+        var coordinates = geometry['coordinates'] as List;
+        for (var coord in coordinates) {
+          points.add(LatLng(coord[1], coord[0]));
+        }
+      }
+    }
+    return points;
+  }
+
+  // To prevent spamming notifications, we track the last alert time per bus
+  final Map<String, DateTime> _lastOffRouteAlert = {};
+
+  void _checkOffRouteStatus() {
+    for (var bus in _buses) {
+      // Find matching route path
+      List<LatLng>? path;
+      final rId = bus.routeId.toLowerCase();
+      // Map color names/routeIDs to paths
+      if (rId.contains("s1") ||
+          rId.contains("green") ||
+          rId.contains("เขียว")) {
+        // Default S1 path (usually Green)
+        // If we want accurate AM/PM tracking we need time context or strict route schedule
+        // For now, use S1 default (Bus Route 1)
+        path = _routePaths['S1'];
+      } else if (rId.contains("s2") ||
+          rId.contains("red") ||
+          rId.contains("แดง")) {
+        path = _routePaths['S2'];
+      } else if (rId.contains("s3") ||
+          rId.contains("blue") ||
+          rId.contains("น้ำเงิน") ||
+          rId.contains("ict")) {
+        path = _routePaths['S3'];
+      }
+
+      if (path != null && path.isNotEmpty) {
+        double minDistance = double.infinity;
+        const distance = Distance();
+
+        // Find distance to closest point on path (Approximate)
+        for (var point in path) {
+          final d = distance.as(LengthUnit.Meter, bus.position, point);
+          if (d < minDistance) {
+            minDistance = d;
+          }
+        }
+
+        if (minDistance > _offRouteThresholdMeters) {
+          debugPrint(
+            "⚠️ ALERT: Bus ${bus.name} (Route ${bus.routeId}) is OFF-ROUTE by ${minDistance.toStringAsFixed(1)} m!",
+          );
+
+          // Trigger Notification (Rate limited: once per minute per bus)
+          final lastAlert = _lastOffRouteAlert[bus.id];
+          if (lastAlert == null ||
+              DateTime.now().difference(lastAlert).inMinutes >= 1) {
+            _lastOffRouteAlert[bus.id] = DateTime.now();
+
+            // "Notify Manager" -> Log to Firestore
+            try {
+              FirebaseFirestore.instance.collection('off_route_logs').add({
+                'bus_id': bus.id,
+                'bus_name': bus.name,
+                'driver_name': bus.driverName,
+                'route_id': bus.routeId,
+                'deviation_meters': minDistance,
+                'timestamp': FieldValue.serverTimestamp(),
+                'status': 'off-route',
+                'location': {
+                  'lat': bus.position.latitude,
+                  'lng': bus.position.longitude,
+                },
+              });
+              debugPrint("📝 Logged off-route event to Firestore for Manager.");
+            } catch (e) {
+              debugPrint("❌ Failed to log off-route event: $e");
+            }
+
+            // ALSO Show Local Notification (Alert) - BUT ONLY FOR MANAGERS
+            if (_isCurrentUserManager()) {
+              String driverInfo = bus.driverName.isNotEmpty
+                  ? " (คนขับ: ${bus.driverName})"
+                  : "";
+              NotificationService.showNotification(
+                id: bus.id.hashCode,
+                title: "⚠️ แจ้งเตือนรถออกนอกเส้นทาง!",
+                body:
+                    "รถ ${bus.name}$driverInfo (สาย ${bus.routeId}) เบี่ยงออกไป ${minDistance.toStringAsFixed(0)} เมตร",
+                payload: "off_route_${bus.id}",
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  bool _isCurrentUserManager() {
+    final user = FirebaseAuth.instance.currentUser;
+    // Hardcoded list from LoginPage (Ideally should be in a shared config)
+    const managerEmails = ['admin@upbus.com', 'manager@upbus.com'];
+    return user != null &&
+        user.email != null &&
+        managerEmails.contains(user.email);
+  }
+
   /// ปิด service (เรียกตอน dispose app)
+  @override
   void dispose() {
     _busSubscription?.cancel();
     _positionSubscription?.cancel();
