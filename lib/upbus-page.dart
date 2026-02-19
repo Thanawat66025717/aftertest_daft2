@@ -401,7 +401,7 @@ class _UpBusHomePageState extends State<UpBusHomePage> {
                                       height: 140,
                                       // 2. ย้าย duration และ curve มาไว้ตรงนี้
                                       duration: const Duration(
-                                        milliseconds: 1500,
+                                        milliseconds: 500,
                                       ),
                                       curve: Curves.linear,
 

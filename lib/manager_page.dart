@@ -1,8 +1,16 @@
 import 'package:flutter/material.dart';
 import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_database/firebase_database.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:provider/provider.dart';
+import 'models/bus_model.dart';
+import 'services/global_location_service.dart';
+import 'package:flutter_map_animations/flutter_map_animations.dart';
 
 /// หน้าผู้จัดการ - ดู Report ของ Feedback และคนขับรถ
 class ManagerPage extends StatefulWidget {
@@ -40,12 +48,17 @@ class _ManagerPageState extends State<ManagerPage>
   Map<String, dynamic>? _activeOffRouteAlert;
   Timer? _alertDismissTimer;
 
+  // --- Live Map ---
+  final MapController _liveMapController = MapController();
+  List<Polyline> _liveMapPolylines = [];
+
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
     _listenToOffRouteLogs();
     _loadTodaySchedule();
+    _loadLiveMapRoutes();
   }
 
   Future<void> _loadTodaySchedule() async {
@@ -237,35 +250,6 @@ class _ManagerPageState extends State<ManagerPage>
             }
           }
         });
-
-    // Also listen for recent list for report/debug (keep minimal logic)
-    FirebaseFirestore.instance
-        .collection('off_route_logs')
-        .orderBy('timestamp', descending: true)
-        .limit(20)
-        .snapshots()
-        .listen((snapshot) {
-          if (mounted) {
-            final now = DateTime.now();
-            final Map<String, DateTime> updatedMap = {};
-            for (var doc in snapshot.docs) {
-              final data = doc.data();
-              final busId = data['bus_id'] as String?;
-              final timestamp = data['timestamp'] as Timestamp?;
-              if (busId != null && timestamp != null) {
-                final time = timestamp.toDate();
-                if (now.difference(time).inSeconds < 60) {
-                  if (!updatedMap.containsKey(busId)) {
-                    updatedMap[busId] = time;
-                  }
-                }
-              }
-            }
-            setState(() {
-              _recentOffRoutes = updatedMap;
-            });
-          }
-        });
   }
 
   @override
@@ -301,11 +285,14 @@ class _ManagerPageState extends State<ManagerPage>
           indicatorColor: Colors.white,
           labelColor: Colors.white,
           unselectedLabelColor: Colors.white70,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
           tabs: const [
             Tab(icon: Icon(Icons.feedback), text: 'Feedback'),
             Tab(icon: Icon(Icons.person), text: 'คนขับรถ'),
             Tab(icon: Icon(Icons.calendar_today), text: 'จัดตาราง'),
             Tab(icon: Icon(Icons.bar_chart), text: 'รายงาน'),
+            Tab(icon: Icon(Icons.map), text: 'Live Map'),
           ],
         ),
       ),
@@ -320,11 +307,427 @@ class _ManagerPageState extends State<ManagerPage>
                 _buildDriverTab(),
                 _buildScheduleTab(),
                 _buildReportTab(),
+                _buildLiveMapTab(),
               ],
             ),
           ),
         ],
       ),
+    );
+  }
+
+  // ─── Live Map ───────────────────────────────────────────────────────────────
+
+  Future<Polyline> _parseGeoJsonAsPolyline(
+    String assetPath,
+    Color color,
+  ) async {
+    final raw = await rootBundle.loadString(assetPath);
+    final json = jsonDecode(raw);
+    final List<LatLng> points = [];
+    for (var feature in (json['features'] as List)) {
+      final geometry = feature['geometry'];
+      if (geometry['type'] == 'LineString') {
+        for (var coord in (geometry['coordinates'] as List)) {
+          points.add(
+            LatLng((coord[1] as num).toDouble(), (coord[0] as num).toDouble()),
+          );
+        }
+      }
+    }
+    return Polyline(points: points, color: color, strokeWidth: 4.0);
+  }
+
+  Future<void> _loadLiveMapRoutes() async {
+    try {
+      final green = await _parseGeoJsonAsPolyline(
+        'assets/data/bus_route1.geojson',
+        const Color(0xFF44B678),
+      );
+      final red = await _parseGeoJsonAsPolyline(
+        'assets/data/bus_route2.geojson',
+        const Color(0xFFFF3859),
+      );
+      final blue = await _parseGeoJsonAsPolyline(
+        'assets/data/bus_route3.geojson',
+        const Color(0xFF1177FC),
+      );
+      if (mounted) {
+        setState(() => _liveMapPolylines = [green, red, blue]);
+      }
+    } catch (e) {
+      debugPrint('Live map route load error: $e');
+    }
+  }
+
+  Color _busColor(String routeColor) {
+    switch (routeColor.toLowerCase()) {
+      case 'green':
+        return const Color(0xFF44B678);
+      case 'red':
+        return const Color(0xFFFF3859);
+      case 'blue':
+        return const Color(0xFF1177FC);
+      default:
+        return Colors.purple;
+    }
+  }
+
+  String _busIconAsset(String routeColor) {
+    switch (routeColor.toLowerCase()) {
+      case 'green':
+        return 'assets/images/bus_green.png';
+      case 'red':
+        return 'assets/images/bus_red.png';
+      case 'blue':
+        return 'assets/images/bus_blue.png';
+      default:
+        return 'assets/images/busiconall.png';
+    }
+  }
+
+  /// คืน label + สี schedule ปัจจุบันของสายหน้ามอ
+  /// 05:00-13:59 → วิ่งปกติ   14:00-00:00 → เข้า PKY
+  ({String label, String sub, Color color}) _greenRouteMode() {
+    final now = DateTime.now();
+    final mins = now.hour * 60 + now.minute;
+    // 05:00 = 300  13:59 = 839   14:00 = 840  00:00 = 0
+    final isNormal = mins >= 300 && mins <= 839;
+    if (isNormal) {
+      return (
+        label: 'สายหน้ามอ: วิ่งปกติ',
+        sub: '05:00 – 13:59  วิ่งเส้นทางปกติ',
+        color: const Color(0xFF44B678),
+      );
+    }
+    return (
+      label: 'สายหน้ามอ: เข้า PKY',
+      sub: '14:00 – 00:00  วิ่งเข้าหอพัก PKY',
+      color: const Color(0xFFFF8C00),
+    );
+  }
+
+  Widget _buildLiveMapTab() {
+    const kUniversity = LatLng(19.03011372185138, 99.89781512200192);
+    return Consumer<GlobalLocationService>(
+      builder: (context, locationService, _) {
+        final buses = locationService.buses;
+        return Stack(
+          children: [
+            FlutterMap(
+              mapController: _liveMapController,
+              options: const MapOptions(
+                initialCenter: kUniversity,
+                initialZoom: 16.5,
+              ),
+              children: [
+                TileLayer(
+                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  userAgentPackageName: 'com.upbus.app',
+                ),
+                // แสดงจุดพักรถ (Rest Stop Areas)
+                CircleLayer(
+                  circles: locationService.restStops.map((center) {
+                    return CircleMarker(
+                      point: center,
+                      color: Colors.green.withOpacity(0.2),
+                      borderColor: Colors.green.withOpacity(0.5),
+                      borderStrokeWidth: 1,
+                      radius: 150, // 150 meters
+                      useRadiusInMeter: true,
+                    );
+                  }).toList(),
+                ),
+                // แสดงจุดพักรถ (Rest Stop Areas)
+                CircleLayer(
+                  circles: locationService.restStops.map((center) {
+                    return CircleMarker(
+                      point: center,
+                      color: Colors.green.withOpacity(0.2),
+                      borderColor: Colors.green.withOpacity(0.5),
+                      borderStrokeWidth: 1,
+                      radius: 150, // 150 meters
+                      useRadiusInMeter: true,
+                    );
+                  }).toList(),
+                ),
+                PolylineLayer(polylines: _liveMapPolylines),
+                AnimatedMarkerLayer(
+                  markers: buses.map((Bus bus) {
+                    final isOffRoute = locationService.isOffRoute(bus.id);
+                    final routeColor = _busColor(bus.routeColor);
+                    final iconPath = _busIconAsset(bus.routeColor);
+
+                    return AnimatedMarker(
+                      key: ValueKey(bus.id),
+                      point: bus.position,
+                      width: 64,
+                      height: 72,
+                      duration: const Duration(milliseconds: 500),
+                      curve: Curves.linear,
+                      builder: (context, animation) => Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          // ป้ายเลขรถ
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: routeColor,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              bus.name.replaceAll('รถเบอร์ ', ''),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 9,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          // ไอคอนรถ + badge
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Container(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(8),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: routeColor.withValues(alpha: 0.4),
+                                      blurRadius: 6,
+                                      offset: const Offset(0, 2),
+                                    ),
+                                  ],
+                                ),
+                                child: Image.asset(
+                                  iconPath,
+                                  width: 42,
+                                  height: 42,
+                                  fit: BoxFit.contain,
+                                ),
+                              ),
+                              // ⚠ badge ถ้า off-route
+                              if (isOffRoute)
+                                Positioned(
+                                  top: -4,
+                                  right: -4,
+                                  child: Container(
+                                    width: 18,
+                                    height: 18,
+                                    decoration: const BoxDecoration(
+                                      color: Colors.orange,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: const Center(
+                                      child: Text(
+                                        '!',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+
+            // Legend
+            Positioned(
+              bottom: 16,
+              left: 16,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(12),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Colors.black26,
+                      blurRadius: 6,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _legendRow(const Color(0xFF44B678), 'สายหน้ามอ (เขียว)'),
+                    const SizedBox(height: 4),
+                    _legendRow(const Color(0xFFFF3859), 'สายหอพัก (แดง)'),
+                    const SizedBox(height: 4),
+                    _legendRow(const Color(0xFF1177FC), 'สาย ICT (น้ำเงิน)'),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Container(
+                          width: 18,
+                          height: 18,
+                          decoration: const BoxDecoration(
+                            color: Colors.orange,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Center(
+                            child: Text(
+                              '!',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'ออกนอกเส้นทาง',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // ปุ่ม center
+            Positioned(
+              bottom: 16,
+              right: 16,
+              child: FloatingActionButton.small(
+                heroTag: 'live_map_center',
+                backgroundColor: Colors.white,
+                foregroundColor: Colors.black87,
+                onPressed: () => _liveMapController.move(kUniversity, 16.5),
+                child: const Icon(Icons.center_focus_strong),
+              ),
+            ),
+            // Schedule banner ด้านบน
+            Positioned(
+              top: 8,
+              left: 12,
+              right: 12,
+              child: Builder(
+                builder: (_) {
+                  final mode = _greenRouteMode();
+                  final now = DateTime.now();
+                  final timeStr =
+                      '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: mode.color,
+                      borderRadius: BorderRadius.circular(12),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black26,
+                          blurRadius: 6,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.schedule,
+                          color: Colors.white,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                mode.label,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              Text(
+                                mode.sub,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Text(
+                          timeStr,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+
+            // ไม่มีรถเลย
+            if (buses.isEmpty)
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Text(
+                    'ยังไม่มีรถออนไลน์',
+                    style: TextStyle(color: Colors.white, fontSize: 16),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _legendRow(Color color, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 8),
+        Text(label, style: const TextStyle(fontSize: 12)),
+      ],
     );
   }
 

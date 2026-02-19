@@ -23,8 +23,8 @@ class RouteService {
     if (routePoints.length < 2) return null;
 
     // 1. หาจุดที่ใกล้ที่สุดบน polyline สำหรับ from และ to
-    final fromProj = _findClosestProjection(from, routePoints);
-    final toProj = _findClosestProjection(to, routePoints);
+    final fromProj = findClosestProjection(from, routePoints);
+    final toProj = findClosestProjection(to, routePoints);
 
     if (fromProj == null || toProj == null) return null;
 
@@ -33,13 +33,13 @@ class RouteService {
   }
 
   /// หาจุดที่ project ลงบน polyline ที่ใกล้ที่สุด
-  /// คืน _Projection ที่มี segmentIndex, projectedPoint, และ distanceToPolyline
-  static _Projection? _findClosestProjection(
+  /// คืน RouteProjection ที่มี segmentIndex, projectedPoint, และ distanceToPolyline
+  static RouteProjection? findClosestProjection(
     LatLng point,
     List<LatLng> polyline,
   ) {
     double minDist = double.infinity;
-    _Projection? best;
+    RouteProjection? best;
 
     for (int i = 0; i < polyline.length - 1; i++) {
       final a = polyline[i];
@@ -51,7 +51,7 @@ class RouteService {
 
       if (dist < minDist) {
         minDist = dist;
-        best = _Projection(
+        best = RouteProjection(
           segmentIndex: i,
           projectedPoint: projected,
           distToPolyline: dist,
@@ -84,8 +84,8 @@ class RouteService {
   /// คำนวณระยะทางตาม polyline ระหว่าง 2 projections
   static double _distanceAlongPolyline(
     List<LatLng> polyline,
-    _Projection fromProj,
-    _Projection toProj,
+    RouteProjection fromProj,
+    RouteProjection toProj,
   ) {
     // ให้ startIdx <= endIdx เสมอ (วัดระยะไปทางเดียว)
     int startIdx, endIdx;
@@ -203,12 +203,12 @@ class RouteService {
 }
 
 /// ข้อมูล projection ของจุดลงบน polyline
-class _Projection {
+class RouteProjection {
   final int segmentIndex;
   final LatLng projectedPoint;
   final double distToPolyline;
 
-  _Projection({
+  RouteProjection({
     required this.segmentIndex,
     required this.projectedPoint,
     required this.distToPolyline,

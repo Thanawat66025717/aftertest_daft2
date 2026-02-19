@@ -60,6 +60,18 @@ class Bus {
       distanceToUser: dist,
     );
   }
+
+  Bus copyWithPosition(LatLng newPosition) {
+    return Bus(
+      id: id,
+      position: newPosition,
+      name: name,
+      routeId: routeId,
+      driverName: driverName,
+      routeColor: routeColor,
+      distanceToUser: distanceToUser,
+    );
+  }
 }
 // --- ก๊อปปี้ส่วนนี้ไปวางต่อท้ายไฟล์ bus_model.dart ---
 

@@ -17,6 +17,21 @@ class GlobalLocationService extends ChangeNotifier {
   static final GlobalLocationService _instance =
       GlobalLocationService._internal();
   factory GlobalLocationService() => _instance;
+
+  // พิกัดจุดพักรถ (Rest Stops) - รัศมี 150 เมตร
+  final List<LatLng> _restStops = const [
+    LatLng(19.030639, 99.923262), // Zone A (หอพัก)
+    LatLng(19.030798, 99.923198),
+    LatLng(19.022599, 99.895530), // Zone B (หน้ามอ)
+    LatLng(19.025462, 99.894947),
+    LatLng(19.025604, 99.894740),
+  ];
+
+  List<LatLng> get restStops => _restStops;
+
+  // ระยะทางที่ยอมรับได้สำหรับจุดพักรถ (เมตร)
+  static const double _restStopRadius = 150.0;
+
   GlobalLocationService._internal();
 
   // State
@@ -37,8 +52,14 @@ class GlobalLocationService extends ChangeNotifier {
       {}; // เก็บระดับการแจ้งเตือนล่าสุดของแต่ละคัน (0=ยังไม่แจ้ง, 1=5นาที, 2=3นาที, 3=1นาที, 4=ถึงแล้ว)
 
   // Off-Route Detection
-  Map<String, List<LatLng>> _routePaths = {}; // Cached route paths
+  final Map<String, List<LatLng>> _routePaths = {}; // Cached route paths
   static const double _offRouteThresholdMeters = 50.0;
+
+  // Snap-to-Route Interpolation
+  final Map<String, LatLng> _displayedPositions =
+      {}; // ตำแหน่งที่แสดงบน UI (smooth)
+  final Map<String, Timer> _interpTimers = {}; // timer ต่อคัน
+  final Map<String, bool> _recentOffRoutes = {}; // Track off-route status
 
   // Subscriptions
   StreamSubscription? _busSubscription;
@@ -50,7 +71,18 @@ class GlobalLocationService extends ChangeNotifier {
 
   // Getters
   LatLng? get userPosition => _userPosition;
-  List<Bus> get buses => _buses;
+  bool isOffRoute(String busId) => _recentOffRoutes.containsKey(busId);
+
+  /// คืน buses พร้อมตำแหน่งที่ smooth แล้ว (snap-to-route)
+  List<Bus> get buses {
+    if (_displayedPositions.isEmpty) return _buses;
+    return _buses.map((bus) {
+      final displayed = _displayedPositions[bus.id];
+      if (displayed != null) return bus.copyWithPosition(displayed);
+      return bus;
+    }).toList();
+  }
+
   Bus? get closestBus => _closestBus;
   List<Map<String, dynamic>> get allBusStops => _allBusStops;
   bool get notifyEnabled => _notifyEnabled;
@@ -156,7 +188,11 @@ class GlobalLocationService extends ChangeNotifier {
       final data = event.snapshot.value;
       if (data == null) return;
 
+      // เก็บ bus เดิมไว้เพื่อ reuse object และเช็ค movement
+      final prevMap = {for (var b in _buses) b.id: b};
+
       List<Bus> newBuses = [];
+      bool anyChanged = false;
 
       if (data is Map) {
         data.forEach((key, value) {
@@ -164,7 +200,30 @@ class GlobalLocationService extends ChangeNotifier {
               value.containsKey('lat') &&
               value.containsKey('lng')) {
             try {
-              newBuses.add(Bus.fromFirebase(key.toString(), value));
+              final fresh = Bus.fromFirebase(key.toString(), value);
+              final prev = prevMap[fresh.id];
+
+              if (prev == null) {
+                // รถใหม่
+                newBuses.add(fresh);
+                anyChanged = true;
+              } else {
+                // ตรวจว่าขยับเกิน 2 เมตรไหม
+                const dist = Distance();
+                final moved = dist.as(
+                  LengthUnit.Meter,
+                  prev.position,
+                  fresh.position,
+                );
+                if (moved >= 2.0) {
+                  newBuses.add(fresh); // ใช้ตำแหน่งใหม่
+                  anyChanged = true;
+                } else {
+                  newBuses.add(
+                    prev,
+                  ); // ใช้ object เดิม — AnimatedMarker ไม่ warp
+                }
+              }
             } catch (e) {
               debugPrint('Error parsing bus $key: $e');
             }
@@ -175,13 +234,29 @@ class GlobalLocationService extends ChangeNotifier {
             data.containsKey('lat') &&
             data.containsKey('lng')) {
           newBuses.add(Bus.fromFirebase('bus_1', data));
+          anyChanged = true;
         }
       }
 
+      // เรียง list ให้ stable ตาม bus id — ป้องกัน key mismatch
+      newBuses.sort((a, b) => a.id.compareTo(b.id));
       _buses = newBuses;
-      _checkOffRouteStatus(); // Check for deviation
-      _updateClosestBus();
-      notifyListeners();
+      _checkOffRouteStatus();
+
+      // เรียก smooth interpolation สำหรับรถที่ตำแหน่งเปลี่ยน
+      if (anyChanged || newBuses.length != prevMap.length) {
+        for (final bus in newBuses) {
+          final prev = prevMap[bus.id];
+          // interpolate เฉพาะรถที่ตำแหน่งเปลี่ยน (หรือรถใหม่)
+          if (prev == null || prev.position != bus.position) {
+            _interpolateAlongRoute(bus);
+          }
+        }
+        _updateClosestBus();
+        // notifyListeners จะถูกเรียกภายใน _interpolateAlongRoute อยู่แล้ว
+        // แต่เรียกเพิ่มเพื่อให้ closestBus อัปเดตทันที
+        notifyListeners();
+      }
     });
   }
 
@@ -582,13 +657,16 @@ class GlobalLocationService extends ChangeNotifier {
 
   Future<void> _loadRoutePaths() async {
     try {
-      _routePaths['S1'] = await _parseGeoJsonToPoints(
+      // S1-AM = สายเขียว เส้นปกติ (05:00-13:59)
+      _routePaths['S1-AM'] = await _parseGeoJsonToPoints(
         'assets/data/bus_route1.geojson',
       );
-      _routePaths['S1-AM'] = await _parseGeoJsonToPoints(
+      // S1-PM = สายเขียว เข้า PKY (14:00-00:00)
+      _routePaths['S1-PM'] = await _parseGeoJsonToPoints(
         'assets/data/bus_route1_pm2.geojson',
       );
-      _routePaths['S1-PM'] = _routePaths['S1']!;
+      // S1 = alias สำหรับ backward-compat
+      _routePaths['S1'] = _routePaths['S1-AM']!;
       _routePaths['S2'] = await _parseGeoJsonToPoints(
         'assets/data/bus_route2.geojson',
       );
@@ -599,6 +677,147 @@ class GlobalLocationService extends ChangeNotifier {
     } catch (e) {
       debugPrint("❌ Error loading route paths: $e");
     }
+  }
+
+  // --- Snap-to-Route Interpolation Helpers ---
+
+  /// เลือก route path ตามสีรถและเวลา (time-aware)
+  List<LatLng>? _getRoutePathForBus(Bus bus) {
+    final rId = bus.routeId.toLowerCase();
+    final isGreenPM = DateTime.now().hour >= 14;
+    if (rId.contains('s1') || rId.contains('green') || rId.contains('เขียว')) {
+      return isGreenPM ? _routePaths['S1-PM'] : _routePaths['S1-AM'];
+    } else if (rId.contains('s2') ||
+        rId.contains('red') ||
+        rId.contains('แดง')) {
+      return _routePaths['S2'];
+    } else if (rId.contains('s3') ||
+        rId.contains('blue') ||
+        rId.contains('น้ำเงิน') ||
+        rId.contains('ict')) {
+      return _routePaths['S3'];
+    }
+    return null;
+  }
+
+  /// Snap ตำแหน่งลง route — คืน (snappedPoint, distanceMeters)
+  ({LatLng snapped, double dist}) _snapToRoute(LatLng pos, List<LatLng> path) {
+    const distance = Distance();
+    LatLng closest = path.first;
+    double minDist = double.infinity;
+    for (final point in path) {
+      final d = distance.as(LengthUnit.Meter, pos, point);
+      if (d < minDist) {
+        minDist = d;
+        closest = point;
+      }
+    }
+    return (snapped: closest, dist: minDist);
+  }
+
+  /// หา index ที่ใกล้ point ที่สุดใน path
+  int _closestIndex(LatLng point, List<LatLng> path) {
+    const distance = Distance();
+    int best = 0;
+    double minDist = double.infinity;
+    for (int i = 0; i < path.length; i++) {
+      final d = distance.as(LengthUnit.Meter, point, path[i]);
+      if (d < minDist) {
+        minDist = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  /// เริ่ม smooth interpolation สำหรับ bus 1 คัน
+  /// - ถ้า on-route: step ผ่าน waypoints บน polyline
+  /// - ถ้า off-route: ใช้ raw GPS ให้ manager เห็นชัด
+  void _interpolateAlongRoute(Bus bus) {
+    // 1. ถ้าอยู่ในจุดพักรถ -> ถือว่าปกติ (ไม่ Off-route)
+    if (_isBusInRestStop(bus)) {
+      if (_recentOffRoutes.containsKey(bus.id)) {
+        _recentOffRoutes.remove(bus.id);
+        notifyListeners();
+      }
+      // ยังคง update position ให้เห็นรถขยับในจุดพัก
+      _displayedPositions[bus.id] = bus.position;
+      notifyListeners();
+      return;
+    }
+
+    final path = _getRoutePathForBus(bus);
+    if (path == null || path.isEmpty) {
+      // ไม่รู้ route -> แสดง raw GPS
+      _displayedPositions[bus.id] = bus.position;
+      notifyListeners();
+      return;
+    }
+
+    // Snap to route
+    final snap = _snapToRoute(bus.position, path);
+
+    // Check Off-route
+    if (snap.dist > _offRouteThresholdMeters) {
+      if (!_recentOffRoutes.containsKey(bus.id)) {
+        _recentOffRoutes[bus.id] = true;
+        // แจ้งเตือน Off-route (ถ้าต้องการ)
+      }
+      _interpTimers[bus.id]?.cancel();
+      _displayedPositions[bus.id] = bus.position;
+      notifyListeners();
+      return;
+    }
+
+    // On-route: Clear alert
+    if (_recentOffRoutes.containsKey(bus.id)) {
+      _recentOffRoutes.remove(bus.id);
+      notifyListeners();
+    }
+
+    // Interpolate logic
+    final prevDisplayed = _displayedPositions[bus.id] ?? snap.snapped;
+    final fromIdx = _closestIndex(prevDisplayed, path);
+    final toIdx = _closestIndex(snap.snapped, path);
+
+    List<LatLng> waypoints;
+    if (fromIdx <= toIdx) {
+      waypoints = path.sublist(fromIdx, toIdx + 1);
+    } else {
+      waypoints = [prevDisplayed, snap.snapped];
+    }
+
+    if (waypoints.length <= 1) {
+      _displayedPositions[bus.id] = snap.snapped;
+      notifyListeners();
+      return;
+    }
+
+    _interpTimers[bus.id]?.cancel();
+    int step = 0;
+    // Animation duration 500ms (tuned)
+    final ms = (500 / waypoints.length).round().clamp(20, 250);
+
+    _interpTimers[bus.id] = Timer.periodic(Duration(milliseconds: ms), (timer) {
+      if (step >= waypoints.length) {
+        timer.cancel();
+        return;
+      }
+      _displayedPositions[bus.id] = waypoints[step];
+      step++;
+      notifyListeners();
+    });
+  }
+
+  bool _isBusInRestStop(Bus bus) {
+    const distance = Distance();
+    for (final stop in _restStops) {
+      if (distance.as(LengthUnit.Meter, bus.position, stop) <=
+          _restStopRadius) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<List<LatLng>> _parseGeoJsonToPoints(String assetPath) async {
@@ -623,7 +842,14 @@ class GlobalLocationService extends ChangeNotifier {
   final Map<String, DateTime> _lastOffRouteAlert = {};
 
   void _checkOffRouteStatus() {
+    final now = DateTime.now();
+    // สายเขียว: ก่อน 14:00 ใช้เส้นปกติ, ตั้งแต่ 14:00 ใช้เส้น PKY
+    final isGreenPM = now.hour >= 14;
+
     for (var bus in _buses) {
+      // ถ้าอยู่ในจุดพักรถ -> ข้ามการเช็ค Off-route
+      if (_isBusInRestStop(bus)) continue;
+
       // Find matching route path
       List<LatLng>? path;
       final rId = bus.routeId.toLowerCase();
@@ -631,10 +857,8 @@ class GlobalLocationService extends ChangeNotifier {
       if (rId.contains("s1") ||
           rId.contains("green") ||
           rId.contains("เขียว")) {
-        // Default S1 path (usually Green)
-        // If we want accurate AM/PM tracking we need time context or strict route schedule
-        // For now, use S1 default (Bus Route 1)
-        path = _routePaths['S1'];
+        // เลือก polyline ตามช่วงเวลา ไม่ใช้เส้นเดียวตลอดวัน
+        path = isGreenPM ? _routePaths['S1-PM'] : _routePaths['S1-AM'];
       } else if (rId.contains("s2") ||
           rId.contains("red") ||
           rId.contains("แดง")) {
